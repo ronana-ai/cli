@@ -31,10 +31,10 @@ run `ronana auth logout`, which also revokes it.
 ronana auth login | status | logout
 ronana account
 ronana model list [filter] [--kind image|video]
-ronana model get google/nano-banana-2-lite/edit
+ronana model get google/nano-banana-pro/edit
 ronana upload ./photo.png                  # prints a ref_ id
-ronana generate cost   google/nano-banana-2-lite/edit --prompt "make it dusk" --image ./photo.png
-ronana generate create google/nano-banana-2-lite/edit --prompt "make it dusk" --image ./photo.png --out ./renders
+ronana generate cost   google/nano-banana-pro/edit --prompt "make it dusk" --image ./photo.png
+ronana generate create google/nano-banana-pro/edit --prompt "make it dusk" --image ./photo.png --out ./renders
 ronana generate get <id> | wait <id> [--out dir]
 ronana generate list
 ronana upscale <id | file | url> --resolution 4k --out ./renders
@@ -172,7 +172,7 @@ in `input_schema`. A media field takes a public https URL or a Ronana id
 `failed`. Apps that support MCP Apps show the image or video right in the chat.
 
 ```json
-{ "model": "google/nano-banana-2/edit", "input": { "prompt": "a lantern shop at dusk", "images": ["https://example.com/ref.png"] } }
+{ "model": "google/nano-banana-pro/edit", "input": { "prompt": "a lantern shop at dusk", "images": ["https://example.com/ref.png"] } }
 ```
 
 Generations and uploads appear in your Ronana library. Your plan's storage

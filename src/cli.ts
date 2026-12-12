@@ -83,8 +83,8 @@ Answer the studio with your own AI (Enhance, assistant, agent; no credits):
   reply <id> --file <f|->       Send a chat's answer to a request (a JSON object)
   agent-tool <id> <tool>        An agent request's read-only lookups
                                 (--input <json|@file.json>)
-  One loop runs per account, on every device: a new one replaces it. A loop
-  stops after 10 minutes with no request.
+  One loop runs per account, on every device: a new one replaces it. After 10
+  minutes with no request it keeps listening, checking every ~10 seconds.
 
 Generate flags:
   --<field> <value>             Any field from \`model get\`. Repeat for lists.

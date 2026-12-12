@@ -122,8 +122,8 @@ const IDLE_FLOOR_MS = 30_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One chat loop's session, as the server tells loops apart. ONE listens per
- *  account: a new id takes over and the older one stops; a loop stops after 15
- *  quiet minutes. `mode` is what the server expects on the wire. */
+ *  account: a new id takes over and the older one stops. A quiet loop keeps
+ *  listening (the server checks less often). `mode` is what the server expects on the wire. */
 export interface ListenerSession {
   id: string;
   mode: "next";
@@ -160,8 +160,8 @@ export async function connectWithRetry(log: (line: string) => void): Promise<Rem
   }
 }
 
-/** The server stopped this listener: another one started (`replaced`), or a
- *  chat loop had no request for 10 minutes (`idle`). It never restarts itself. */
+/** The server stopped this listener: another one started (`replaced`), or `idle`
+ *  (only from a server that still stopped quiet loops). It never restarts itself. */
 export class ListenerStopped extends Error {
   constructor(readonly reason: "replaced" | "idle") {
     super(
