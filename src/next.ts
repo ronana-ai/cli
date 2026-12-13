@@ -133,8 +133,9 @@ export function describeNext(
     'Say "Writing your reply…" in one short line, then send your answer, writing it only once: put the reply JSON straight into the command (pipe it to `--file -`, or save it to a file and pass that). Do not write the answer out in the chat too; the studio shows it.',
     `  ${REPLY_SHAPE[request.kind]}`,
     `  ronana reply ${request.id} --file -`,
-    'If it is refused, fix what it says and send again. Once it is sent, say "Sent." in one short line, then run this again as a background task, to wait for the next request:',
+    'If it is refused, fix what it says and send again. Once it is sent, say "Sent." in one short line, then wait for the next request with:',
     `  ronana next --app "${app}"`,
+    "Run it as a background task ONLY if your harness automatically wakes you when a background command finishes (e.g. Claude Code). Otherwise (e.g. Codex, Cursor, Gemini CLI), run it as a single foreground command with max timeout — NEVER poll a background process in a loop.",
   );
   if (update) lines.push(updateLine(update));
   return lines.join("\n");
@@ -156,7 +157,7 @@ export function describeStop(
   return [
     `RONANA STUDIO: ${why}`,
     "Tell the user that in one short line, and do NOT run `ronana next` again unless they ask.",
-    `To listen again later, run this as a background task: ronana next --app "${app}"`,
+    `To listen again later, run: ronana next --app "${app}" (background if your harness auto-wakes on exit, otherwise foreground).`,
   ].join("\n");
 }
 
@@ -190,14 +191,23 @@ export async function nextRequest(
   dir: string,
   session: ListenerSession,
   startHeartbeat: (id: string) => { stop(): void },
+  maxWaitMs?: number,
 ): Promise<string> {
-  let request: StudioRequest;
+  let request: StudioRequest | null;
   let update: CliUpdate | null;
+  let timedOut: boolean | undefined;
   try {
-    ({ request, update } = await waitForRequest(remote, app, session));
+    ({ request, update, timedOut } = await waitForRequest(remote, app, session, undefined, maxWaitMs));
   } catch (error) {
     if (error instanceof ListenerStopped) return describeStop(error, app);
     throw error;
+  }
+  if (!request || timedOut) {
+    return [
+      "RONANA STUDIO: Wait window elapsed with no request yet.",
+      `To keep listening (same idle clock), run: ronana next --app "${app}"`,
+      "NEVER poll in a short loop; only re-run if the user wants you to keep listening.",
+    ].join("\n");
   }
   // Before anything slow: the studio drops a request nobody reports on.
   const beat = startHeartbeat(request.id);

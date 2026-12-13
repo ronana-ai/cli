@@ -75,11 +75,34 @@ async function serve() {
           annotations: tool.annotations,
           ...(tool.icons ? { icons: tool.icons } : {}),
         },
-        async (args) =>
-          remote.callTool({
-            name: tool.name,
-            arguments: args as Record<string, unknown>,
-          }),
+        async (args, extra) => {
+          const req = extra?.mcpReq;
+          const progressToken = req?._meta?.progressToken;
+          if (tool.name !== "wait_for_requests" || progressToken === undefined || !req?.notify) {
+            return remote.callTool({
+              name: tool.name,
+              arguments: args as Record<string, unknown>,
+            });
+          }
+          // Emit periodic MCP progress heartbeats while waiting so stdio
+          // clients that respect resetTimeoutOnProgress keep the call alive.
+          let tick = 0;
+          const timer = setInterval(() => {
+            tick += 1;
+            void req.notify({
+              method: "notifications/progress",
+              params: { progressToken, progress: tick, message: "Waiting for Ronana studio request..." },
+            }).catch(() => {});
+          }, 15_000);
+          try {
+            return await remote.callTool({
+              name: tool.name,
+              arguments: args as Record<string, unknown>,
+            });
+          } finally {
+            clearInterval(timer);
+          }
+        },
       );
     }
     server.registerTool(

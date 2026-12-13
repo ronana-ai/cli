@@ -187,9 +187,11 @@ export async function waitForRequest(
   app: string,
   session: ListenerSession,
   onRetry?: (error: unknown, waitMs: number) => void,
-): Promise<{ request: StudioRequest; update: CliUpdate | null }> {
+  maxWaitMs?: number,
+): Promise<{ request: StudioRequest | null; update: CliUpdate | null; timedOut?: boolean }> {
   let backoff = 0;
   let update: CliUpdate | null = null;
+  const deadline = maxWaitMs != null && maxWaitMs > 0 ? Date.now() + maxWaitMs : null;
   const args = {
     app,
     listener_id: session.id,
@@ -199,13 +201,20 @@ export async function waitForRequest(
   };
   for (;;) {
     const asked = Date.now();
+    if (deadline !== null && asked >= deadline) {
+      return { request: null, update, timedOut: true };
+    }
+    const callArgs =
+      deadline !== null
+        ? { ...args, wait_seconds: Math.max(1, Math.min(45, Math.ceil((deadline - asked) / 1000))) }
+        : args;
     let request: StudioRequest | null;
     try {
       let reported: CliUpdate | undefined;
       ({ request, update: reported } = await callTool<{
         request: StudioRequest | null;
         update?: CliUpdate;
-      }>(remote, "wait_for_requests", args));
+      }>(remote, "wait_for_requests", callArgs));
       update = reported ?? null;
       backoff = 0;
     } catch (error) {
@@ -219,7 +228,13 @@ export async function waitForRequest(
       continue;
     }
     if (request) return { request, update };
-    if (Date.now() - asked < IDLE_FLOOR_MS) await sleep(IDLE_FLOOR_MS);
+    if (deadline !== null && Date.now() >= deadline) {
+      return { request: null, update, timedOut: true };
+    }
+    if (Date.now() - asked < IDLE_FLOOR_MS) {
+      const wait = deadline !== null ? Math.min(IDLE_FLOOR_MS, Math.max(0, deadline - Date.now())) : IDLE_FLOOR_MS;
+      if (wait > 0) await sleep(wait);
+    }
   }
 }
 

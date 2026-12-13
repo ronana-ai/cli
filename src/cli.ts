@@ -52,6 +52,15 @@ import {
   type ModelContract,
 } from "./input.js";
 
+/** Detect the current AI harness from its environment when --app is omitted. */
+function detectHarnessApp(env: Record<string, string | undefined> = process.env): string {
+  if (env.CLAUDE_CODE_SESSION_ID) return "Claude Code";
+  if (env.CODEX_THREAD_ID || env.CODEX_SANDBOX || env.CODEX_CI) return "Codex";
+  if (env.CURSOR_TRACE_ID || env.CURSOR_SESSION_ID) return "Cursor";
+  if (env.GEMINI_CLI || env.GEMINI_CLI_SESSION_ID) return "Gemini CLI";
+  return "MCP";
+}
+
 /** How often a waiting chat loop checks it still holds the listener lock. */
 const LOCK_CHECK_MS = 2_000;
 
@@ -78,9 +87,10 @@ const HELP = `Usage: ronana <command>
                                 --favorites, --limit 1-100, --all for every page)
 
 Answer the studio with your own AI (Enhance, assistant, agent; no credits):
-  next [--app "name"]           For an AI chat that answers the studio itself: wait for
-                                one request, save its files, print it, and exit
-                                (run it as a background task, then again after replying)
+  next [--app "name"]           For any AI chat (Claude Code, Codex, Cursor, etc.):
+                                wait for one request, save its files, print it, and exit
+                                (background if your harness auto-wakes on exit, otherwise
+                                foreground — never poll it in a loop; optional --max-wait <sec>)
   reply <id> --file <f|->       Send a chat's answer to a request (a JSON object)
   push --file <f|->             Unasked: { cards, message? } onto the open agent board
                                 (each waits for Confirm), or { prompt } into the composer
@@ -577,7 +587,9 @@ async function main() {
       if (beatFor) return withRemote((r) => heartbeat(r, beatFor));
       // One loop per computer: the newest takes over.
       claimListener();
-      const app = flag(args, "app")?.trim() || "Claude Code";
+      const app = flag(args, "app")?.trim() || detectHarnessApp();
+      const maxWaitRaw = flag(args, "max_wait");
+      const maxWaitMs = maxWaitRaw !== undefined ? seconds(args, "max_wait", 0) * 1000 : undefined;
       // A newer chat's loop takes the lock without killing this one: while it
       // still waits, this loop stops and tells its chat why. (Once a request
       // is in hand it finishes; the server lets only the newest loop claim.)
@@ -594,6 +606,7 @@ async function main() {
           requestsDir(),
           listenerSession(),
           spawnHeartbeat,
+          maxWaitMs,
         );
         clearInterval(watch);
         return print(text);
