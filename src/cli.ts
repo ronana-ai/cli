@@ -19,7 +19,8 @@
 // Answering the studio with your own AI (no credits):
 //   ronana next [--app "name"]           a chat's loop: wait for one request, print it, exit
 //   ronana reply <id> --file <f | ->     send that chat's answer
-//   ronana agent-tool <id> <tool>        an agent request's read-only lookups
+//   ronana push --file <f | ->           send cards to the open board (or a prompt to the composer)
+//   ronana agent-tool <id|board> <tool>  an agent request's read-only lookups (board: for push)
 //   ronana listen                        (discontinued) removes the old terminal listener
 
 import { randomUUID } from "node:crypto";
@@ -81,10 +82,13 @@ Answer the studio with your own AI (Enhance, assistant, agent; no credits):
                                 one request, save its files, print it, and exit
                                 (run it as a background task, then again after replying)
   reply <id> --file <f|->       Send a chat's answer to a request (a JSON object)
+  push --file <f|->             Unasked: { cards, message? } onto the open agent board
+                                (each waits for Confirm), or { prompt } into the composer
   agent-tool <id> <tool>        An agent request's read-only lookups
-                                (--input <json|@file.json>)
-  One loop runs per account, on every device: a new one replaces it. After 10
-  minutes with no request it keeps listening, checking every ~10 seconds.
+                                (--input <json|@file.json>); id "board" for a push
+                                (board list_models also prints card_schema)
+  One loop runs per account, on every device: a new one replaces it. With no
+  request it checks every ~4s for 15 minutes, every ~15s to an hour, then stops.
 
 Generate flags:
   --<field> <value>             Any field from \`model get\`. Repeat for lists.
@@ -606,6 +610,19 @@ async function main() {
       await withRemote((r) => callTool(r, "reply", { ...body, id }));
       return print("Sent to the studio.");
     }
+    case "push": {
+      // No request to answer: the user asked in this chat. One call, no loop.
+      const file = flag(args, "file");
+      if (!file) throw new Error("Usage: ronana push --file <push.json | ->");
+      const body = await readJsonArg(file === "-" ? "-" : `@${resolve(file)}`, "The push");
+      delete body.id;
+      const data = await withRemote((r) => callTool<{ board_waiting?: boolean | null; studio_waiting?: boolean | null }>(r, "reply", body));
+      const toBoard = Array.isArray(body.cards) && body.cards.length > 0;
+      const waiting = toBoard ? data?.board_waiting : data?.studio_waiting;
+      return print(waiting === false
+        ? `Saved, but no ${toBoard ? "agent board" : "studio tab"} has you picked right now: it shows up when one opens within 10 minutes.`
+        : toBoard ? "Sent to the board. The cards wait for Confirm." : "Sent to the composer.");
+    }
     case "agent-tool": {
       const [id, name] = args.positional;
       if (!id || !name)
@@ -614,7 +631,8 @@ async function main() {
         );
       const raw = flag(args, "input");
       const input = raw ? await readJsonArg(raw, "--input") : {};
-      const result = await withRemote((r) => callTool(r, "agent_tool", { id, name, input }));
+      // "board": no request, the lookups a push's cards are checked with.
+      const result = await withRemote((r) => callTool(r, "agent_tool", { ...(id === "board" ? {} : { id }), name, input }));
       return print(JSON.stringify(result, null, 2));
     }
     case "listen":
