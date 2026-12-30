@@ -1,6 +1,6 @@
 // The CLI's input handling, kept free of any network or terminal I/O so it
-// can be tested: argv parsing, and turning flags into a model's provider-native
-// `input` body using the contract `get_model` publishes.
+// can be tested: argv parsing, and turning flags into a model's `input` using
+// the contract `get_model` publishes.
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -22,6 +22,14 @@ const BOOLEAN_FLAGS = new Set([
   "favorites",
   "all",
 ]);
+/** `model list --image` narrows a list, while `generate create m --image x.png`
+ *  attaches a file: these take no value where there is nothing to attach to. */
+const LIST_KIND_FLAGS = new Set(["image", "video"]);
+const SUBCOMMANDS = new Set(["list", "get", "create", "cost", "wait"]);
+const listsByKind = (command: string | undefined, argv: string[]) =>
+  command === "models" ||
+  ((command === "model" || command === "generate") &&
+    argv.find((arg) => SUBCOMMANDS.has(arg)) === "list");
 /** CLI options that are meaningless without a value. A model's own fields stay
  *  lenient, since a bare `--sound` means true. */
 const VALUE_FLAGS = new Set([
@@ -44,7 +52,8 @@ const VALUE_FLAGS = new Set([
   "source",
 ]);
 
-export function parseArgs(argv: string[]): Args {
+export function parseArgs(argv: string[], command?: string): Args {
+  const kindOnly = listsByKind(command, argv) ? LIST_KIND_FLAGS : null;
   const positional: string[] = [];
   const flags = new Map<string, string[]>();
   for (let i = 0; i < argv.length; i++) {
@@ -61,7 +70,7 @@ export function parseArgs(argv: string[]): Args {
     const name = (eq > 0 ? arg.slice(2, eq) : arg.slice(2)).replaceAll("-", "_");
     let value: string;
     if (eq > 0) value = arg.slice(eq + 1);
-    else if (!BOOLEAN_FLAGS.has(name) && i + 1 < argv.length && !argv[i + 1]!.startsWith("--"))
+    else if (!BOOLEAN_FLAGS.has(name) && !kindOnly?.has(name) && i + 1 < argv.length && !argv[i + 1]!.startsWith("--"))
       value = argv[++i]!;
     else if (VALUE_FLAGS.has(name))
       throw new Error(`--${name.replaceAll("_", "-")} needs a value.`);
@@ -78,6 +87,26 @@ const takeFlag = (args: Args, name: string) => {
   args.flags.delete(name);
   return v;
 };
+
+/** `--image` / `--video` (or `--kind image|video`) on a list command. */
+export function listKind(args: Args): "image" | "video" | undefined {
+  const kind = flag(args, "kind") ?? (has(args, "image") ? "image" : has(args, "video") ? "video" : undefined);
+  if (has(args, "image") && has(args, "video")) return undefined;
+  if (kind !== undefined && kind !== "image" && kind !== "video")
+    throw new Error("--kind must be image or video.");
+  return kind;
+}
+
+/** A length of time: seconds, or a number with s, m or h ("90", "20m"). */
+export function seconds(args: Args, name: string, fallback: number): number {
+  const raw = flag(args, name);
+  if (raw === undefined) return fallback;
+  const match = /^(\d+(?:\.\d+)?)(s|m|h)?$/i.exec(raw.trim());
+  const value = match ? Number(match[1]) * { s: 1, m: 60, h: 3600 }[(match[2] ?? "s").toLowerCase() as "s" | "m" | "h"] : 0;
+  if (value <= 0)
+    throw new Error(`--${name.replaceAll("_", "-")} must be a positive number of seconds, or a time like 20m.`);
+  return value;
+}
 
 /** `ronana library` / `ronana folder items` flags → list_library's input.
  *  `folder` may also come positionally (`folder items <name>`). */
@@ -221,6 +250,7 @@ export async function buildInput(
 ): Promise<Record<string, unknown>> {
   const input = await readInputFlag(takeFlag(args, "input"));
   const properties = contract.input_schema.properties ?? {};
+  const kinds = ["image", "video", "audio"];
   for (const [rawName, values] of args.flags) {
     if (RESERVED.has(rawName)) continue;
     let name =
@@ -229,7 +259,7 @@ export async function buildInput(
         : rawName.replaceAll("_", "-") in properties
           ? rawName.replaceAll("_", "-")
           : rawName;
-    if (!(name in properties) && ["image", "video", "audio"].includes(name))
+    if (kinds.includes(name) && !(name in properties))
       name = shorthandTarget(contract, name) ?? name;
     const schema = properties[name];
     if (!schema) {
@@ -241,6 +271,8 @@ export async function buildInput(
       const items = values.flatMap((v) => jsonArray(v) ?? [coerce(name, v, schema.items)]);
       input[name] = [...(Array.isArray(input[name]) ? (input[name] as unknown[]) : []), ...items];
     } else {
+      if (values.length > 1 && contract.media_fields.some((m) => m.field === name))
+        throw new Error(`${contract.id} takes one file for "${name}".`);
       input[name] = coerce(name, values.at(-1)!, schema);
     }
   }

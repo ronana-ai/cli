@@ -6,13 +6,13 @@
 //
 //   ronana auth login | logout | status
 //   ronana account
-//   ronana model list [filter] [--kind image|video]
+//   ronana model list [filter] [--image|--video]
 //   ronana model get <model>
-//   ronana upload <file | https-url>
+//   ronana upload <file | https-url> | list
 //   ronana generate create <model> --prompt "…" [--<field> value …] [--wait] [--out dir]
 //   ronana generate cost <model> [same flags as create]
 //   ronana generate get | wait <id> [--out dir]
-//   ronana generate list [--limit n]
+//   ronana generate list [--image|--video] [--limit n]
 //   ronana upscale <id | file | https-url> [--resolution r] [--model m] [--wait] [--out dir]
 //   ronana folder list | add <folder> <id…>
 //
@@ -43,9 +43,11 @@ import {
   has,
   isRemoteValue,
   libraryInput,
+  listKind,
   parseArgs,
   readJsonArg,
   replaceLocalMedia,
+  seconds,
   typeOf,
   type Args,
   type JsonSchema,
@@ -66,27 +68,51 @@ const LOCK_CHECK_MS = 2_000;
 
 const HELP = `Usage: ronana <command>
 
-  auth login                    Sign in with your browser (--base-url, --no-browser)
-  auth logout                   Sign out and revoke the token
-  auth status                   Show the signed-in server
-  account                       Plan and credit balance
-  model list [filter]           Models you can run (--kind image|video; alias: models)
-  model get <model>             A model's fields, media inputs and priced fields
-  upload <file|https-url>       Add a reference to your library, print its id
-  generate create <model>       Start a generation (costs credits)
-  generate cost <model>         Credits a generation would cost (free)
-  generate get <id>             Status and download links
-  generate wait <id>            Wait for a generation to finish
-  generate list                 Recent generations (--limit n)
-  upscale <id|file|url>         Upscale a video (costs credits; --resolution, --model)
-  folder list                   Your library folders (alias: folders)
-  folder items <folder>         What is in a folder: ids to use in generate
-  folder add <folder> <id…>     File items into a folder (made if missing)
-  library                       Your library, newest first (--folder <name|id>,
-                                --kind images|videos|audio, --source uploads|generated,
-                                --favorites, --limit 1-100, --all for every page)
+Start
+  auth login                    Sign in with your browser
+  auth status | logout          Who is signed in; sign out
+  account                       Plan and credits
 
-Answer the studio with your own AI (Enhance, assistant, agent; no credits):
+Models
+  model list [filter]           Models you can run (--image, --video)
+  model get <model>             What a model takes, with its defaults
+
+Generate
+  generate create <model>       Make an image or video (costs credits)
+  generate cost <model>         What it would cost (free, same flags)
+  generate list                 Recent generations (--image, --video, --limit n)
+  generate get <id>             Status and links
+  generate wait <id…>           Wait for it to finish
+  upscale <id|file|url>         Upscale a video (--resolution, --model)
+
+Library
+  upload <file|https-url>       Add a file, print its id
+  upload list                   Your uploads
+  library                       Everything, newest first (--kind, --source,
+                                --folder, --favorites, --limit n, --all)
+  folder list                   Your folders
+  folder items <folder>         What is in one
+  folder add <folder> <id…>     File items (makes the folder if missing)
+
+Flags for generate
+  --prompt "…"                  What to make
+  --image, --video, --audio     Files to work from: a path, https URL or id. Repeatable
+  --start-image, --end-image    First and last frame of a video
+  --aspect-ratio, --resolution, --duration, --count, …
+                                Any field \`model get\` lists
+  --wait                        Wait for the result and print its link
+  --out <dir>                   Wait, then download into <dir>
+  --wait-timeout <time>         How long to wait: 600, 20m (default 10m)
+  --input <json|@file.json>     The whole request as JSON
+  --idempotency-key <key>       Resend safely: the same key bills once
+
+  ronana generate create seedance-2.5 --prompt "a fox in snow" --out ./renders
+
+Every command takes --json. Answer the studio with your own AI: ronana help studio
+`;
+
+const STUDIO_HELP = `Answer the studio with your own AI (Enhance, assistant, agent; no credits)
+
   next [--app "name"]           For any AI chat (Claude Code, Codex, Cursor, etc.):
                                 wait for one request, save its files, print it, and exit
                                 (background if your harness auto-wakes on exit, otherwise
@@ -97,22 +123,11 @@ Answer the studio with your own AI (Enhance, assistant, agent; no credits):
   agent-tool <id> <tool>        An agent request's read-only lookups
                                 (--input <json|@file.json>); id "board" for a push
                                 (board list_models also prints card_schema)
-  One loop runs per account, on every device: a new one replaces it. With no
-  request it checks every ~4s for 15 minutes, every ~15s to an hour, then stops.
 
-Generate flags:
-  --<field> <value>             Any field from \`model get\`. Repeat for lists.
-  --image/--video/--audio <v>   A file, https URL or ref_/img_/gen_ id
-  --input <json|@file.json>     The whole input body (flags override it)
-  --wait                        Wait for the result and print its link
-  --out <dir>                   Wait, then download the outputs into <dir>
-  --wait-timeout <sec>          Default 600
-  --wait-interval <sec>         Least time between checks, default 3
-  --idempotency-key <key>       Resend safely: same key bills once
-
-Global: --json for machine-readable output (generate, model, folder, library,
-upload, account, auth status), --help, --version. auth login|logout|status also work without "auth".
+One loop runs per account, on every device: a new one replaces it. With no
+request it checks every ~4s for 15 minutes, every ~15s to an hour, then stops.
 `;
+const STUDIO_COMMANDS = new Set(["next", "reply", "push", "agent-tool"]);
 
 // ── output ───────────────────────────────────────────────────────────────────
 
@@ -124,6 +139,20 @@ const note = (line: string) => {
 const emit = (data: unknown, human: () => void) =>
   JSON_OUT ? print(JSON.stringify(data, null, 2)) : human();
 
+/** Rows in columns as wide as their widest value; the last one runs free, cut
+ *  to the terminal's width so a row stays one line. */
+function table(rows: string[][]) {
+  const widths = (rows[0] ?? []).map((_, i) => Math.max(...rows.map((row) => row[i]!.length)));
+  for (const row of rows) {
+    const line = row
+      .map((cell, i) => (i === row.length - 1 ? cell : cell.padEnd(widths[i]!)))
+      .join("  ")
+      .trimEnd();
+    const width = process.stdout.isTTY ? process.stdout.columns : 0;
+    print(width && line.length > width ? `${line.slice(0, width - 1)}…` : line);
+  }
+}
+
 // ── models ───────────────────────────────────────────────────────────────────
 
 function describeField(name: string, schema: JsonSchema, required: boolean) {
@@ -134,10 +163,11 @@ function describeField(name: string, schema: JsonSchema, required: boolean) {
   if (schema.minimum !== undefined || schema.maximum !== undefined)
     parts.push(`${schema.minimum ?? ""}..${schema.maximum ?? ""}`);
   if (schema.default !== undefined) parts.push(`default ${JSON.stringify(schema.default)}`);
-  return `  --${name.padEnd(22)} ${parts.join("  ")}${required ? "  (required)" : ""}`;
+  const line = `  --${name.replaceAll("_", "-").padEnd(22)} ${parts.join("  ")}${required ? "  (required)" : ""}`;
+  return schema.description ? `${line}\n${" ".repeat(27)}${schema.description}` : line;
 }
 
-/** Model ids are lowercase paths; forgive the casing and a trailing slash. */
+/** Model names are lowercase; forgive the casing and a trailing slash. */
 const modelId = (raw: string) => raw.trim().replace(/\/+$/, "").toLowerCase();
 
 // ── generations ──────────────────────────────────────────────────────────────
@@ -153,14 +183,6 @@ interface Generation {
   charged: boolean;
 }
 const TERMINAL = new Set(["completed", "failed", "canceled"]);
-
-function seconds(args: Args, name: string, fallback: number): number {
-  const raw = flag(args, name);
-  const value = raw === undefined ? fallback : Number(raw);
-  if (!Number.isFinite(value) || value <= 0)
-    throw new Error(`--${name.replaceAll("_", "-")} must be a positive number of seconds.`);
-  return value;
-}
 
 async function waitFor(remote: Remote, id: string, args: Args): Promise<Generation> {
   const timeoutMs = seconds(args, "wait_timeout", 600) * 1000;
@@ -229,6 +251,32 @@ async function download(gen: Generation, dir: string): Promise<string[]> {
   return saved;
 }
 
+/** Follow several jobs to the end. One that fails or outlasts the wait never
+ *  costs the others: each finished result is still printed and saved. */
+async function waitForAll(remote: Remote, ids: string[], args: Args) {
+  if (ids.length === 1) return finish(await waitFor(remote, ids[0]!, args), args);
+  const settled = await Promise.allSettled(ids.map((id) => waitFor(remote, id, args)));
+  const out = flag(args, "out");
+  const rows: Record<string, unknown>[] = [];
+  for (const [i, result] of settled.entries()) {
+    try {
+      if (result.status === "rejected") throw result.reason;
+      const gen = result.value;
+      if (!JSON_OUT) await finish(gen, args);
+      else {
+        rows.push({ ...gen, ...(out ? { files: gen.status === "completed" ? await download(gen, out) : [] } : {}) });
+        if (gen.status !== "completed") process.exitCode = 1;
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (JSON_OUT) rows.push({ id: ids[i], error: { message } });
+      else process.stderr.write(`${ids[i]}: ${message}\n`);
+      process.exitCode = 1;
+    }
+  }
+  if (JSON_OUT) print(JSON.stringify(rows, null, 2));
+}
+
 async function finish(gen: Generation, args: Args) {
   const out = flag(args, "out");
   const files = gen.status === "completed" && out ? await download(gen, out) : [];
@@ -262,30 +310,43 @@ async function withRemote<T>(fn: (remote: Remote) => Promise<T>): Promise<T> {
 }
 
 /** A queued job: print its id, or with --wait / --out follow it to the end. */
-async function queuedThenFinish(remote: Remote, queued: { id: string }, args: Args) {
+async function queuedThenFinish(remote: Remote, queued: { id: string; ids?: string[] }, args: Args) {
+  const ids = queued.ids ?? [queued.id];
   if (!has(args, "wait") && !has(args, "out")) {
     return emit(queued, () => {
-      print(queued.id);
-      note(`Check it with \`ronana generate wait ${queued.id}\`.`);
+      ids.forEach((id) => print(id));
+      note(`Check it with \`ronana generate wait ${ids.join(" ")}\`.`);
     });
   }
-  note(`Queued ${queued.id}.`);
-  await finish(await waitFor(remote, queued.id, args), args);
+  note(`Queued ${ids.join(", ")}.`);
+  await waitForAll(remote, ids, args);
 }
 
 async function generateCommand(sub: string | undefined, args: Args) {
   const [target] = args.positional;
   if (sub === "list") {
+    const kind = listKind(args);
     const limit = Number(flag(args, "limit") ?? 25);
     if (!Number.isInteger(limit) || limit < 1 || limit > 100)
       throw new Error("--limit must be a whole number from 1 to 100.");
     const rows = await withRemote((r) =>
-      callTool<{ id: string; status: string; created_at: string }[]>(r, "list_generations", {
-        limit,
-      }),
+      callTool<{ id: string; status: string; kind?: string; model?: string; prompt?: string | null; created_at: string }[]>(
+        r,
+        "list_generations",
+        { limit, ...(kind ? { kind } : {}) },
+      ),
     );
     return emit(rows, () =>
-      rows.forEach((g) => print(`${g.id.padEnd(28)} ${g.status.padEnd(11)} ${g.created_at}`)),
+      table(
+        rows.map((g) => [
+          g.id,
+          g.status,
+          g.kind ?? "",
+          g.model ?? "",
+          g.created_at.slice(0, 16).replace("T", " "),
+          (g.prompt ?? "").replace(/\s+/g, " ").slice(0, 80),
+        ]),
+      ),
     );
   }
   if (!target)
@@ -296,7 +357,8 @@ async function generateCommand(sub: string | undefined, args: Args) {
     const gen = await withRemote((r) => callTool<Generation>(r, "get_generation", { id: target }));
     return finish(gen, args);
   }
-  if (sub === "wait") return withRemote(async (r) => finish(await waitFor(r, target, args), args));
+  if (sub === "wait")
+    return withRemote((r) => waitForAll(r, args.positional, args));
   if (sub !== "create" && sub !== "cost")
     throw new Error("Use generate create | cost | get | wait | list.");
 
@@ -308,22 +370,25 @@ async function generateCommand(sub: string | undefined, args: Args) {
       return (await uploadFile(remote, path)).id;
     });
     if (sub === "cost") {
-      const quote = await callTool<{ credits?: number; available?: boolean }>(
+      const quote = await callTool<{ credits?: number; available?: boolean; settings?: Record<string, unknown> }>(
         remote,
         "estimate_cost",
         { model: contract.id, input },
       );
-      return emit(quote, () =>
+      return emit(quote, () => {
         print(
           quote.available === false ? "This request cannot be priced." : `${quote.credits} credits`,
-        ),
-      );
+        );
+        // The settings it would run at, defaults included.
+        const settings = Object.entries(quote.settings ?? {});
+        if (settings.length) note(settings.map(([k, v]) => `${k.replaceAll("_", " ")} ${v}`).join(", "));
+      });
     }
     /* Always send a key. The server otherwise derives one from the JSON-RPC
        id, which restarts at the same value in every CLI process, so the same
        command run twice in ten minutes would return the first generation. */
     const idempotency_key = flag(args, "idempotency_key") ?? randomUUID();
-    const queued = await callTool<{ id: string }>(remote, "generate", {
+    const queued = await callTool<{ id: string; ids?: string[] }>(remote, "generate", {
       model: contract.id,
       input,
       idempotency_key,
@@ -334,9 +399,7 @@ async function generateCommand(sub: string | undefined, args: Args) {
 
 async function modelCommand(sub: string | undefined, args: Args) {
   if (sub === "list" || sub === undefined) {
-    const kind = flag(args, "kind");
-    if (kind !== undefined && kind !== "image" && kind !== "video")
-      throw new Error("--kind must be image or video.");
+    const kind = listKind(args);
     const filter = args.positional[0]?.toLowerCase();
     const models = (
       await withRemote((r) =>
@@ -357,11 +420,7 @@ async function modelCommand(sub: string | undefined, args: Args) {
             ? `No models match "${args.positional[0]}".`
             : "No models are available on your plan.",
         );
-      models.forEach((m) =>
-        print(
-          `${m.id.padEnd(52)} ${m.kind.padEnd(6)} ${m.name}${m.best_for ? `  ${m.best_for}` : ""}`,
-        ),
-      );
+      table(models.map((m) => [m.id, m.kind, m.name, m.best_for ?? ""]));
     });
   }
   if (sub !== "get") throw new Error("Use model list | get.");
@@ -380,7 +439,7 @@ async function modelCommand(sub: string | undefined, args: Args) {
     if (contract.media_fields.length) {
       print();
       print(
-        `Media (file, https URL or id): ${contract.media_fields.map((m) => `${m.field} [${m.kind}]`).join(", ")}`,
+        `Files (path, https URL or id): ${contract.media_fields.map((m) => `${m.field.replace(/\[\]$/, "")} (${m.kind})`).join(", ")}`,
       );
     }
     if (contract.priced_fields.length) print(`Priced by: ${contract.priced_fields.join(", ")}`);
@@ -483,13 +542,17 @@ async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const takesSub =
     command === "auth" || command === "model" || command === "generate" || command === "folder";
-  const args = parseArgs(rest);
+  const args = parseArgs(rest, command);
   // The subcommand is the first word that is not a flag, wherever the flags
   // sit (`ronana generate --json list`, `ronana generate --help`).
   const sub = takesSub ? args.positional.shift() : undefined;
   JSON_OUT = has(args, "json");
   if (!command || ["help", "--help", "-h"].includes(command) || has(args, "help"))
-    return void process.stdout.write(HELP);
+    return void process.stdout.write(
+      STUDIO_COMMANDS.has(command ?? "") || (command === "help" && args.positional[0] === "studio")
+        ? STUDIO_HELP
+        : HELP,
+    );
   if (["version", "--version", "-v"].includes(command)) return print(CLI_VERSION);
 
   switch (command) {
@@ -559,6 +622,10 @@ async function main() {
     case "upload": {
       const source = args.positional[0];
       if (!source) throw new Error("Usage: ronana upload <file | https-url>");
+      if (source === "list" && !existsSync(resolve(source))) {
+        args.flags.set("source", ["uploads"]);
+        return libraryCommand(args);
+      }
       if (/^http:\/\//i.test(source))
         throw new Error("Use an https:// link; plain http is not accepted.");
       const ref = await withRemote((r) =>
@@ -672,7 +739,7 @@ main().catch((error) => {
     };
     let message = String(error.error.message ?? "The request failed.");
     if (code === "MODEL_UNKNOWN")
-      message = "This model is not available. Run `ronana model list` for the current ids.";
+      message = "This model is not available. Run `ronana model list` for the current names.";
     // Name the field the server refused, unless the message already does.
     else if (typeof field === "string" && !message.includes(field))
       message = `${field}: ${message}`;
