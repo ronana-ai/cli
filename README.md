@@ -28,10 +28,12 @@ run `ronana auth logout`, which also revokes it.
 ## Command line
 
 ```text
-ronana model list --video                  # models you can run
-ronana model get seedance-2.5              # what one takes, with its defaults
+# the models you can run, and what one takes, with its defaults
+ronana model list --video
+ronana model get seedance-2.5
 
-ronana generate cost   seedance-2.5 --prompt "a fox in snow"     # free
+# a price check is free
+ronana generate cost   seedance-2.5 --prompt "a fox in snow"
 ronana generate create seedance-2.5 --prompt "a fox in snow" --out ./renders
 ronana generate create seedance-2.5 --prompt "she turns around" --start-image ./a.png --wait
 ronana generate create nano-banana-3 --prompt "make it dusk" --image ./photo.png --out ./renders
@@ -39,7 +41,8 @@ ronana generate list --image
 ronana generate get <id> | wait <id…> [--out dir]
 ronana upscale <id | file | url> --resolution 4k --out ./renders
 
-ronana upload ./photo.png | list           # an upload prints its ref_ id
+# an upload prints its ref_ id
+ronana upload ./photo.png | list
 ronana library --folder "<name>" --kind images --all
 ronana folder list | items <folder> | add <folder> <id…>
 ronana account

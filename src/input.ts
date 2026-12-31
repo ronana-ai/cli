@@ -4,11 +4,14 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 
 export interface Args {
   positional: string[];
   flags: Map<string, string[]>;
+  /** Flags given nothing, or an empty value (an unset shell variable). Only a
+   *  yes/no field may stand alone. */
+  bare: Set<string>;
 }
 
 const BOOLEAN_FLAGS = new Set([
@@ -16,9 +19,6 @@ const BOOLEAN_FLAGS = new Set([
   "wait",
   "help",
   "no_browser",
-  "on_startup",
-  "off_startup",
-  "background",
   "favorites",
   "all",
 ]);
@@ -31,7 +31,7 @@ const listsByKind = (command: string | undefined, argv: string[]) =>
   ((command === "model" || command === "generate") &&
     argv.find((arg) => SUBCOMMANDS.has(arg)) === "list");
 /** CLI options that are meaningless without a value. A model's own fields stay
- *  lenient, since a bare `--sound` means true. */
+ *  for `buildInput` to judge, since a bare `--sound` means true. */
 const VALUE_FLAGS = new Set([
   "out",
   "input",
@@ -56,6 +56,7 @@ export function parseArgs(argv: string[], command?: string): Args {
   const kindOnly = listsByKind(command, argv) ? LIST_KIND_FLAGS : null;
   const positional: string[] = [];
   const flags = new Map<string, string[]>();
+  const bare = new Set<string>();
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "-h") {
@@ -74,10 +75,18 @@ export function parseArgs(argv: string[], command?: string): Args {
       value = argv[++i]!;
     else if (VALUE_FLAGS.has(name))
       throw new Error(`--${name.replaceAll("_", "-")} needs a value.`);
-    else value = "true";
+    else {
+      value = "true";
+      bare.add(name);
+    }
+    if (!value.trim()) {
+      // An empty --app means "work it out" and spends nothing.
+      if (VALUE_FLAGS.has(name) && name !== "app") throw new Error(`--${name.replaceAll("_", "-")} needs a value.`);
+      bare.add(name);
+    }
     flags.set(name, [...(flags.get(name) ?? []), value]);
   }
-  return { positional, flags };
+  return { positional, flags, bare };
 }
 
 export const flag = (args: Args, name: string) => args.flags.get(name)?.at(-1);
@@ -106,6 +115,34 @@ export function seconds(args: Args, name: string, fallback: number): number {
   if (value <= 0)
     throw new Error(`--${name.replaceAll("_", "-")} must be a positive number of seconds, or a time like 20m.`);
   return value;
+}
+
+/** Checks a paid command's own options BEFORE anything is sent, so a typo is
+ *  never found out after the credits are spent. `words` is how many plain words
+ *  the command takes; `fields`, where given, the only other flags it knows. */
+export function checkSpend(args: Args, words: number, fields?: readonly string[]) {
+  const extra = args.positional[words];
+  if (extra !== undefined)
+    throw new Error(
+      `Unexpected "${extra}". Put text with spaces in quotes, and repeat a flag for each file (--image a.png --image b.png).`,
+    );
+  for (const name of fields ? args.flags.keys() : [])
+    if (!fields!.includes(name) && (name === "input" || !RESERVED.has(name)))
+      throw new Error(`Unknown option --${name.replaceAll("_", "-")}. This command takes ${fields!.map((f) => `--${f}`).join(", ")}.`);
+  // The command's own options hold one value each; `buildInput` judges a model's.
+  for (const [name, values] of args.flags)
+    if (values.length > 1 && !BOOLEAN_FLAGS.has(name) && (RESERVED.has(name) || fields?.includes(name)))
+      throw new Error(`--${name.replaceAll("_", "-")} was given more than once.`);
+  seconds(args, "wait_timeout", 600);
+  seconds(args, "wait_interval", 3);
+  const out = flag(args, "out");
+  if (out === undefined) return;
+  let path = resolve(out);
+  while (!existsSync(path)) {
+    if (dirname(path) === path) throw new Error(`--out: ${path} does not exist.`);
+    path = dirname(path);
+  }
+  if (!statSync(path).isDirectory()) throw new Error(`--out must be a folder; ${path} is a file.`);
 }
 
 /** `ronana library` / `ronana folder items` flags → list_library's input.
@@ -251,6 +288,7 @@ export async function buildInput(
   const input = await readInputFlag(takeFlag(args, "input"));
   const properties = contract.input_schema.properties ?? {};
   const kinds = ["image", "video", "audio"];
+  const filled = new Set<string>();
   for (const [rawName, values] of args.flags) {
     if (RESERVED.has(rawName)) continue;
     let name =
@@ -267,12 +305,25 @@ export async function buildInput(
         `${contract.id} has no field "${rawName}". Fields: ${Object.keys(properties).join(", ")}.`,
       );
     }
+    // `--negative-prompt ""` is the one empty value that means what it says:
+    // nothing to avoid. An empty prompt would run a job nobody described.
+    const cleared = name === "negative_prompt" && !values.at(-1)!.trim();
+    if (args.bare.has(rawName) && typeOf(schema) !== "boolean" && !cleared)
+      throw new Error(`--${rawName.replaceAll("_", "-")} needs a value.`);
     if (typeOf(schema) === "array") {
       const items = values.flatMap((v) => jsonArray(v) ?? [coerce(name, v, schema.items)]);
       input[name] = [...(Array.isArray(input[name]) ? (input[name] as unknown[]) : []), ...items];
     } else {
-      if (values.length > 1 && contract.media_fields.some((m) => m.field === name))
-        throw new Error(`${contract.id} takes one file for "${name}".`);
+      // Two values for a field that holds one, from one flag repeated or from
+      // two that mean the same field here (--image, --start-image): keeping
+      // either would run, and charge for, something else than was typed.
+      if (values.length > 1 || filled.has(name))
+        throw new Error(
+          contract.media_fields.some((m) => m.field === name)
+            ? `${contract.id} takes one file for "${name}".`
+            : `--${name.replaceAll("_", "-")} was given more than once.`,
+        );
+      filled.add(name);
       input[name] = coerce(name, values.at(-1)!, schema);
     }
   }

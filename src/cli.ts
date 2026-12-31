@@ -24,8 +24,8 @@
 //   ronana listen                        (discontinued) removes the old terminal listener
 
 import { randomUUID } from "node:crypto";
-import { createWriteStream, existsSync, statSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { constants, createWriteStream, existsSync, statSync } from "node:fs";
+import { access, mkdir } from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -39,6 +39,7 @@ import { removeOldListener } from "./startup.js";
 import { CLI_VERSION } from "./version.js";
 import {
   buildInput,
+  checkSpend,
   flag,
   has,
   isRemoteValue,
@@ -230,6 +231,15 @@ const EXT_BY_TYPE: Record<string, string> = {
   "video/quicktime": ".mov",
 };
 
+/** Make the --out folder just before a paid call, so one that cannot be made
+ *  (a name the system forbids) stops it while it is free. */
+async function makeOut(args: Args) {
+  const out = flag(args, "out");
+  if (!out) return;
+  await mkdir(out, { recursive: true });
+  await access(out, constants.W_OK);
+}
+
 async function download(gen: Generation, dir: string): Promise<string[]> {
   if (existsSync(dir) && !statSync(dir).isDirectory())
     throw new Error(`--out must be a folder; ${dir} is a file.`);
@@ -349,6 +359,8 @@ async function generateCommand(sub: string | undefined, args: Args) {
       ),
     );
   }
+  if (sub !== undefined && !["create", "cost", "get", "wait"].includes(sub))
+    throw new Error("Use generate create | cost | get | wait | list.");
   if (!target)
     throw new Error(
       `Usage: ronana generate ${sub ?? "create"} <${sub === "get" || sub === "wait" ? "id" : "model"}>`,
@@ -359,8 +371,7 @@ async function generateCommand(sub: string | undefined, args: Args) {
   }
   if (sub === "wait")
     return withRemote((r) => waitForAll(r, args.positional, args));
-  if (sub !== "create" && sub !== "cost")
-    throw new Error("Use generate create | cost | get | wait | list.");
+  checkSpend(args, 1);
 
   await withRemote(async (remote) => {
     const contract = await callTool<ModelContract>(remote, "get_model", { id: modelId(target) });
@@ -388,6 +399,7 @@ async function generateCommand(sub: string | undefined, args: Args) {
        id, which restarts at the same value in every CLI process, so the same
        command run twice in ten minutes would return the first generation. */
     const idempotency_key = flag(args, "idempotency_key") ?? randomUUID();
+    await makeOut(args);
     const queued = await callTool<{ id: string; ids?: string[] }>(remote, "generate", {
       model: contract.id,
       input,
@@ -452,11 +464,13 @@ async function upscaleCommand(args: Args) {
     throw new Error(
       "Usage: ronana upscale <gen_…|ref_… id | file | https-url> [--resolution 4k] [--out dir]",
     );
+  checkSpend(args, 1, ["resolution", "model"]);
   await withRemote(async (remote) => {
     // A local file uploads first; an id or a URL goes as-is.
     const resolved = isRemoteValue(source)
       ? source
       : (note(`Uploading ${basename(source)}…`), (await uploadFile(remote, resolve(source))).id);
+    await makeOut(args);
     const queued = await callTool<{ id: string }>(remote, "upscale", {
       source: resolved,
       ...(flag(args, "model") ? { model: flag(args, "model") } : {}),
